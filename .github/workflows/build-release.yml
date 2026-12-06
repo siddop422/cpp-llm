@@ -1,0 +1,104 @@
+name: Windows x64 Build and Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'llm_studio.cpp'
+      - 'README.md'
+      - '.github/workflows/build-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-windows:
+    name: Build Windows x64 executable
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile application
+        run: |
+          cl.exe /nologo /O2 /std:c++20 /EHsc /W4 /Fe:llm-studio.exe llm_studio.cpp user32.lib gdi32.lib comdlg32.lib
+          if ($LASTEXITCODE -ne 0) { throw "MSVC compilation failed with exit code $LASTEXITCODE" }
+
+      - name: Verify executable is a Windows x64 PE file
+        run: |
+          if (!(Test-Path -LiteralPath "llm-studio.exe")) { throw "Compiler did not produce llm-studio.exe" }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path "llm-studio.exe"))
+          if ($bytes.Length -lt 256 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Output is not a valid PE executable" }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -lt 0 -or $peOffset + 6 -gt $bytes.Length) { throw "Invalid PE header offset" }
+          if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) { throw "Missing PE signature" }
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) { throw ("Expected x64 PE machine 0x8664, got 0x{0:X4}" -f $machine) }
+          Write-Host ("Verified Windows x64 executable: {0:N0} bytes" -f $bytes.Length)
+
+      - name: Prepare release package
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item llm-studio.exe package/llm-studio.exe
+          Copy-Item README.md package/README.md
+          Compress-Archive -Path package/* -DestinationPath cpp-llm-windows-x64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-llm-windows-x64
+          path: |
+            llm-studio.exe
+            cpp-llm-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check whether initial release already exists
+        id: release-check
+        run: |
+          $headers = @{ Accept = "application/vnd.github+json"; Authorization = "Bearer $env:GITHUB_TOKEN"; "X-GitHub-Api-Version" = "2022-11-28" }
+          $url = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v0.1.0"
+          try {
+            $release = Invoke-RestMethod -Uri $url -Headers $headers -Method Get
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host ("Release already exists: {0}" -f $release.html_url)
+          } catch {
+            if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+              "exists=false" >> $env:GITHUB_OUTPUT
+              Write-Host "Initial release does not exist yet; it will be created after this successful build."
+            } else {
+              throw
+            }
+          }
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Publish v0.1.0 release
+        if: steps.release-check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          target_commitish: ${{ github.sha }}
+          name: C++ LLM Studio v0.1.0
+          body: |
+            First Windows x64 build of C++ LLM Studio.
+
+            Includes the native Win32 desktop app and a ZIP package with the executable and README. See the repository README for the built-in assistant's limitations and the experimental `.bin` loader compatibility notes.
+          files: |
+            llm-studio.exe
+            cpp-llm-windows-x64.zip
+          draft: false
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
